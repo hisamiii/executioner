@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Coalesced uvec4 streaming GEMM for M=32 (projector mm.0 / mm.2), SINGLE weight read!
+// 1 subgroup (32 lanes) owns 1 output row n across all M=32 rows!
+// Each lane loads W[n, k8] ONCE (512B/wave coalesced) and multiplies against A[0..31, k8].
+// Grid: (N / 4, 1, 1) -> mm.0: 1024 WGs, mm.2: 512 WGs -> 100% DRAM saturation!
+layout(constant_id = 0) const uint OUT_MODE = 2u; // 2=bias+gelu f16, 3=bias f32
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(std430, binding = 0) readonly buffer BufA { uvec4 a8[]; };
+layout(std430, binding = 1) readonly buffer BufW { uvec4 w8[]; };
+layout(std430, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 3) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 4) writeonly buffer BufC32 { float c32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+float fast_erf(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + fast_erf(x * 0.7071067811865475244));
+}
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (n >= pc.N) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint K8 = pc.K >> 3u;
+    uint w_base = n * K8;
+
+    float acc[32];
+    for (uint m = 0u; m < 32u; m++) acc[m] = 0.0;
+
+    for (uint k8 = lane; k8 < K8; k8 += 32u) {
+        uvec4 wv = w8[w_base + k8];
+        vec2 wp0 = unpackHalf2x16(wv.x);
+        vec2 wp1 = unpackHalf2x16(wv.y);
+        vec2 wp2 = unpackHalf2x16(wv.z);
+        vec2 wp3 = unpackHalf2x16(wv.w);
+
+        for (uint m = 0u; m < 32u; m++) {
+            uvec4 av = a8[m * K8 + k8];
+            vec2 ap0 = unpackHalf2x16(av.x);
+            vec2 ap1 = unpackHalf2x16(av.y);
+            vec2 ap2 = unpackHalf2x16(av.z);
+            vec2 ap3 = unpackHalf2x16(av.w);
+            acc[m] += dot(wp0, ap0) + dot(wp1, ap1) + dot(wp2, ap2) + dot(wp3, ap3);
+        }
+    }
+
+    float b = bias[n];
+    for (uint m = 0u; m < 32u; m++) {
+        float val = subgroupAdd(acc[m]);
+        if (lane == 0u) {
+            uint idx = m * pc.N + n;
+            float v = val + b;
+            if (OUT_MODE == 2u) c16[idx] = float16_t(gelu_erf(v));
+            else if (OUT_MODE == 3u) c32[idx] = v;
+        }
+    }
+}

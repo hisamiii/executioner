@@ -1,0 +1,44 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// Quantize FP16 activation matrix A[M, K] -> split Q8_0 (A_qs uint[M, K/4], A_ds float[M, K/32])
+// 1 subgroup (32 lanes) = 1 Q8_0 block of 32 elements. Zero LDS, zero barriers!
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(std430, binding = 1) writeonly buffer BufAqs { uint a_qs[]; };
+layout(std430, binding = 2) writeonly buffer BufAds { float a_ds[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+} pc;
+
+void main() {
+    uint n_blocks = pc.M * (pc.K >> 5u);
+    uint blk = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (blk >= n_blocks) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    float x = float(a[(blk << 5u) + lane]);
+    float amax = subgroupMax(abs(x));
+    float d = amax * (1.0 / 127.0);
+    float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(int(roundEven(x * inv_d)), -127, 127);
+    uint qb = uint(q & 0xFF) << ((lane & 3u) * 8u);
+
+    // Pack 4 consecutive lanes into one uint
+    qb |= subgroupShuffleXor(qb, 1u);
+    qb |= subgroupShuffleXor(qb, 2u);
+    if ((lane & 3u) == 0u) {
+        a_qs[(blk << 3u) + (lane >> 2u)] = qb;
+    }
+    if (lane == 0u) {
+        a_ds[blk] = d;
+    }
+}

@@ -1,0 +1,61 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer SrcCurr { uint curr[]; };
+layout(std430, binding = 1) readonly buffer SrcPrev { uint prev[]; };
+layout(std430, binding = 2) writeonly buffer DstGlobal { float global_rgb[]; };
+layout(std430, binding = 3) writeonly buffer DstFovea  { float fovea_rgb[];  };
+layout(std430, binding = 4) writeonly buffer DstDiff   { float diff_buf[];   };
+layout(std430, binding = 5) buffer Stats { uint changed_count; };
+
+layout(push_constant) uniform Params {
+    uint src_w;
+    uint src_h;
+    uint glob_sz;
+    uint fov_sz;
+    uint fov_x0;
+    uint fov_y0;
+    uint threshold;
+    uint mode; // 0 = global+diff, 1 = fovea
+} p;
+
+vec3 unpack_rgb(uint px) {
+    return vec3(float(px & 0xFFu), float((px >> 8) & 0xFFu), float((px >> 16) & 0xFFu)) * (1.0 / 255.0);
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (p.mode == 0u) {
+        if (gx >= p.glob_sz || gy >= p.glob_sz) return;
+        uint sx = (gx * p.src_w) / p.glob_sz;
+        uint sy = (gy * p.src_h) / p.glob_sz;
+        uint sidx = sy * p.src_w + sx;
+        uint cpx = curr[sidx];
+        uint ppx = prev[sidx];
+        vec3 c = unpack_rgb(cpx);
+        vec3 pr = unpack_rgb(ppx);
+        uint oidx = gy * p.glob_sz + gx;
+        uint plane = p.glob_sz * p.glob_sz;
+        global_rgb[oidx] = c.r;
+        global_rgb[plane + oidx] = c.g;
+        global_rgb[2u * plane + oidx] = c.b;
+        vec3 d = abs(c - pr);
+        float dm = max(d.r, max(d.g, d.b));
+        diff_buf[oidx] = dm;
+        if (dm * 255.0 > float(p.threshold)) {
+            atomicAdd(changed_count, 1u);
+        }
+    } else {
+        if (gx >= p.fov_sz || gy >= p.fov_sz) return;
+        uint sx = min(p.fov_x0 + gx, p.src_w - 1u);
+        uint sy = min(p.fov_y0 + gy, p.src_h - 1u);
+        uint cpx = curr[sy * p.src_w + sx];
+        vec3 c = unpack_rgb(cpx);
+        uint oidx = gy * p.fov_sz + gx;
+        uint plane = p.fov_sz * p.fov_sz;
+        fovea_rgb[oidx] = c.r;
+        fovea_rgb[plane + oidx] = c.g;
+        fovea_rgb[2u * plane + oidx] = c.b;
+    }
+}

@@ -1,0 +1,140 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// Hardware V_DOT4_I32_I8 (dotPacked4x8EXT) Q8_0 GEMM: C[M, N] = A_q8[M, K] * W_q8[N, K]^T
+// Zero weight LDS, zero dequant-to-FP16, 100% coalesced 128-byte weight reads!
+//
+// Spec constants:
+//  0: BM      (rows of M per WG: 32, 64, 128)
+//  1: BN      (cols of N per WG: 4, 8, 16, 32)
+//  2: N_SGS_M (subgroups splitting M)
+//  3: OUT_MODE (0=plain f16, 1=res f16, 2=bias+gelu f16, 3=bias f32)
+//  4: WG_THREADS (N_SGS_M * N_SGS_N * 32)
+//
+// Each subgroup has 32 lanes = (4 N-cols) x (8 K-lanes), each K-lane loads 1 uvec4 = 16 int8 weights!
+// So 1 K-step = BK = 128 elements (4 Q8_0 blocks, 128 contiguous bytes = 1 cache line per N-col!).
+// Wait: N_SGS_N = BN / 4. Each subgroup computes TM = BM / N_SGS_M rows of M (max 16).
+layout(constant_id = 0) const uint BM = 128u;
+layout(constant_id = 1) const uint BN = 16u;
+layout(constant_id = 2) const uint N_SGS_M = 2u;
+layout(constant_id = 3) const uint OUT_MODE = 0u;
+layout(constant_id = 4) const uint WG_THREADS = 256u;
+
+layout(local_size_x_id = 4) in;
+
+layout(std430, binding = 0) readonly buffer BufAqs { uvec4 aq16[]; };
+layout(std430, binding = 1) readonly buffer BufAds { float ad[]; };
+layout(std430, binding = 2) readonly buffer BufWqs { uvec4 wq16[]; };
+layout(std430, binding = 3) readonly buffer BufWds { uint wd2[]; };
+layout(std430, binding = 4) readonly buffer BufAux { float aux[]; };
+layout(std430, binding = 5) readonly buffer BufRes { float16_t res[]; };
+layout(std430, binding = 6) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 7) writeonly buffer BufC32 { float c32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+// Max BM=128, BK=128 -> 128 * 8 uvec4 = 1024 uvec4 = 16 KB LDS; scales 128 * 4 float = 2 KB LDS.
+shared uvec4 shA[128u * 8u];
+shared float shAd[128u * 4u];
+
+float fast_erf(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + fast_erf(x * 0.7071067811865475244));
+}
+
+void main() {
+    const uint N_SGS_N = BN / 4u;
+    const uint TM = BM / N_SGS_M; // <= 16
+    const uint K16 = pc.K >> 4u;  // uvec4 of int8 per row
+    const uint K32 = pc.K >> 5u;  // float scale per row (A)
+    const uint K64 = pc.K >> 6u;  // uint (2 fp16 scales) per row (W)
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint sg_m = sg / N_SGS_N;
+    uint sg_n = sg % N_SGS_N;
+    uint lane = gl_SubgroupInvocationID;
+    uint k_lane = lane & 7u;      // 0..7 -> 16 bytes each = 128 bytes/row!
+    uint n_lane = lane >> 3u;     // 0..3 -> 4 cols per subgroup
+
+    uint m0 = gl_WorkGroupID.y * BM;
+    uint n0 = gl_WorkGroupID.x * BN + sg_n * 4u + n_lane;
+    uint rm0 = sg_m * TM;
+
+    float acc[16];
+    for (uint im = 0u; im < TM; im++) acc[im] = 0.0;
+
+    uint a_cnt = BM * 8u;
+    uint ad_cnt = BM * 4u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 128u) {
+        uint k016 = k0 >> 4u;
+        uint k032 = k0 >> 5u;
+        uint k064 = k0 >> 6u;
+
+        // Cooperative load A_qs + A_ds into LDS (coalesced!)
+        for (uint idx = tid; idx < a_cnt; idx += WG_THREADS) {
+            uint lr = idx >> 3u;
+            uint lc = idx & 7u;
+            shA[idx] = aq16[(m0 + lr) * K16 + k016 + lc];
+        }
+        for (uint idx = tid; idx < ad_cnt; idx += WG_THREADS) {
+            uint lr = idx >> 2u;
+            uint lc = idx & 3u;
+            shAd[idx] = ad[(m0 + lr) * K32 + k032 + lc];
+        }
+        barrier();
+
+        // Direct global load of W_qs (100% coalesced 128-byte cache line per n0!)
+        uvec4 w = wq16[n0 * K16 + k016 + k_lane];
+        uint pair_idx = k_lane >> 2u; // 0 for k_lane 0..3, 1 for 4..7
+        f16vec2 ds2 = unpackFloat2x16(wd2[n0 * K64 + k064 + pair_idx]);
+        float dw = float(((k_lane & 2u) == 0u) ? ds2.x : ds2.y);
+
+        uint sc_col = k_lane >> 1u; // 0..3 -> Q8_0 block inside BK=128
+        for (uint im = 0u; im < TM; im++) {
+            uint r = rm0 + im;
+            uvec4 a = shA[r * 8u + k_lane];
+            int s = dotPacked4x8EXT(int(w.x), int(a.x))
+                  + dotPacked4x8EXT(int(w.y), int(a.y))
+                  + dotPacked4x8EXT(int(w.z), int(a.z))
+                  + dotPacked4x8EXT(int(w.w), int(a.w));
+            acc[im] += float(s) * (dw * shAd[r * 4u + sc_col]);
+        }
+        barrier();
+    }
+
+    // Reduce across 8 K-lanes in subgroup (3 shuffles, zero LDS!)
+    for (uint im = 0u; im < TM; im++) {
+        float v = acc[im];
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (k_lane == 0u) {
+            uint gm = m0 + rm0 + im;
+            if (gm < pc.M && n0 < pc.N) {
+                uint out_idx = gm * pc.N + n0;
+                if (OUT_MODE == 0u) c16[out_idx] = float16_t(v);
+                else if (OUT_MODE == 1u) c16[out_idx] = float16_t(v + float(res[out_idx]));
+                else if (OUT_MODE == 2u) c16[out_idx] = float16_t(gelu_erf(v + aux[n0]));
+                else if (OUT_MODE == 3u) c32[out_idx] = v + aux[n0];
+            }
+        }
+    }
+}

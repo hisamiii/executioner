@@ -1,0 +1,149 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// Split-layout Q8_0 -> FP16 WMMA GEMM optimized for M=32 projector (mm.0, mm.2)
+// Each WG computes 32 x 32 (2x2? No: 4 subgroups x 16x16 = 32 x 32 or 128 threads 4 SGs -> 32 x 32 / 32 x 64)
+// Double-buffered registers or BK=64 with direct uvec4 int8 loads!
+layout(constant_id = 0) const uint BN = 64u;       // 32 or 64
+layout(constant_id = 1) const uint OUT_MODE = 2u; // 2=bias+gelu f16, 3=bias f32
+layout(constant_id = 2) const uint WG_SG_M = 2u;
+layout(constant_id = 3) const uint WG_SG_N = 2u;
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BufA { uvec4 a8[]; };
+layout(std430, binding = 1) readonly buffer BufWqs { uvec4 wq16[]; };
+layout(std430, binding = 2) readonly buffer BufWds { uint wd2[]; };
+layout(std430, binding = 3) readonly buffer BufAux { float aux[]; };
+layout(std430, binding = 4) readonly buffer BufRes { float16_t res[]; };
+layout(std430, binding = 5) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 6) writeonly buffer BufC32 { float c32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+const uint BK = 64u;
+const uint AS = 72u;
+shared float16_t shA[32u * 72u];
+shared float16_t shB[64u * 72u];
+shared float shC[4u * 256u];
+
+float fast_erf(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + fast_erf(x * 0.7071067811865475244));
+}
+
+void main() {
+    const uint SG_N = BN / (WG_SG_N * 16u);
+    const uint K8 = pc.K >> 3u;
+    const uint K16 = pc.K >> 4u;
+    const uint K64 = pc.K >> 6u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint sg_m = sg / WG_SG_N;
+    const uint sg_n = sg % WG_SG_N;
+    const uint n0 = gl_WorkGroupID.x * BN;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2];
+    for (uint in_ = 0u; in_ < SG_N; in_++)
+        acc[in_] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint a_cnt = 32u * 8u; // 256 uvec4 -> 2 per thread
+    uint b_cnt = BN * 4u;  // BN * (64/16)
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += BK) {
+        uint k08 = k0 >> 3u;
+        uint k016 = k0 >> 4u;
+        uint k064 = k0 >> 6u;
+        for (uint idx = tid; idx < a_cnt; idx += 128u) {
+            uint lr = idx >> 3u;
+            uint lc8 = idx & 7u;
+            uvec4 v = a8[lr * K8 + (k08 + lc8)];
+            uint base = lr * AS + (lc8 << 3u);
+            f16vec2 p0 = unpackFloat2x16(v.x);
+            f16vec2 p1 = unpackFloat2x16(v.y);
+            f16vec2 p2 = unpackFloat2x16(v.z);
+            f16vec2 p3 = unpackFloat2x16(v.w);
+            shA[base + 0u] = p0.x; shA[base + 1u] = p0.y;
+            shA[base + 2u] = p1.x; shA[base + 3u] = p1.y;
+            shA[base + 4u] = p2.x; shA[base + 5u] = p2.y;
+            shA[base + 6u] = p3.x; shA[base + 7u] = p3.y;
+        }
+        for (uint idx = tid; idx < b_cnt; idx += 128u) {
+            uint lr = idx >> 2u;
+            uint lc16 = idx & 3u;
+            uint row = n0 + lr;
+            uvec4 v = wq16[row * K16 + (k016 + lc16)];
+            f16vec2 ds2 = unpackFloat2x16(wd2[row * K64 + k064]);
+            float16_t d = (lc16 < 2u) ? ds2.x : ds2.y;
+            uint base = lr * AS + (lc16 << 4u);
+            int w0 = int(v.x), w1 = int(v.y), w2 = int(v.z), w3 = int(v.w);
+            shB[base +  0u] = float16_t(bitfieldExtract(w0,  0, 8)) * d;
+            shB[base +  1u] = float16_t(bitfieldExtract(w0,  8, 8)) * d;
+            shB[base +  2u] = float16_t(bitfieldExtract(w0, 16, 8)) * d;
+            shB[base +  3u] = float16_t(bitfieldExtract(w0, 24, 8)) * d;
+            shB[base +  4u] = float16_t(bitfieldExtract(w1,  0, 8)) * d;
+            shB[base +  5u] = float16_t(bitfieldExtract(w1,  8, 8)) * d;
+            shB[base +  6u] = float16_t(bitfieldExtract(w1, 16, 8)) * d;
+            shB[base +  7u] = float16_t(bitfieldExtract(w1, 24, 8)) * d;
+            shB[base +  8u] = float16_t(bitfieldExtract(w2,  0, 8)) * d;
+            shB[base +  9u] = float16_t(bitfieldExtract(w2,  8, 8)) * d;
+            shB[base + 10u] = float16_t(bitfieldExtract(w2, 16, 8)) * d;
+            shB[base + 11u] = float16_t(bitfieldExtract(w2, 24, 8)) * d;
+            shB[base + 12u] = float16_t(bitfieldExtract(w3,  0, 8)) * d;
+            shB[base + 13u] = float16_t(bitfieldExtract(w3,  8, 8)) * d;
+            shB[base + 14u] = float16_t(bitfieldExtract(w3, 16, 8)) * d;
+            shB[base + 15u] = float16_t(bitfieldExtract(w3, 24, 8)) * d;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 4u; kk++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopMatLoad(matA, shA, sg_m * 16u * AS + kk * 16u, AS, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint in_ = 0u; in_ < SG_N; in_++) {
+                uint br = (sg_n * SG_N + in_) * 16u;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, shB, br * AS + kk * 16u, AS, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[in_] = coopMatMulAdd(matA, matB, acc[in_]);
+            }
+        }
+        barrier();
+    }
+
+    uint lane = gl_SubgroupInvocationID;
+    uint c_base = sg * 256u;
+    uint gm0 = sg_m * 16u;
+    for (uint in_ = 0u; in_ < SG_N; in_++) {
+        uint gn0 = n0 + (sg_n * SG_N + in_) * 16u;
+        coopMatStore(acc[in_], shC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint e = lane; e < 256u; e += 32u) {
+            uint r = e >> 4u;
+            uint c = e & 15u;
+            uint gm = gm0 + r;
+            uint gn = gn0 + c;
+            if (gm >= pc.M || gn >= pc.N) continue;
+            float val = shC[c_base + e];
+            uint out_idx = gm * pc.N + gn;
+            if (OUT_MODE == 2u) c16[out_idx] = float16_t(gelu_erf(val + aux[gn]));
+            else if (OUT_MODE == 3u) c32[out_idx] = val + aux[gn];
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+}

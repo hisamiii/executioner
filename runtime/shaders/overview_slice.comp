@@ -1,0 +1,38 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer SrcCurr { uint curr[]; };
+layout(std430, binding = 1) writeonly buffer DstRgb { float out_rgb[]; };
+
+layout(push_constant) uniform Params {
+    uint src_w;
+    uint src_h;
+    uint src_stride_px;
+    uint dst_w;        // 512 (overview), 256 (fovea M=64/M=32)
+    uint dst_h;        // 416 (overview), 256 (fovea M=64), 128 (fovea M=32)
+    uint crop_x0;      // 0 for overview
+    uint crop_y0;      // 0 for overview
+    uint crop_w;       // src_w for overview, dst_w for 1:1 fovea
+    uint crop_h;       // src_h for overview, dst_h for 1:1 fovea
+} p;
+
+vec3 unpack_xrgb(uint px) {
+    return vec3(float((px >> 16) & 0xFFu), float((px >> 8) & 0xFFu), float(px & 0xFFu)) * (1.0 / 255.0);
+}
+
+void main() {
+    uint dx = gl_GlobalInvocationID.x;
+    uint dy = gl_GlobalInvocationID.y;
+    if (dx >= p.dst_w || dy >= p.dst_h) return;
+
+    uint sx = min(p.crop_x0 + (dx * p.crop_w) / p.dst_w, p.src_w - 1u);
+    uint sy = min(p.crop_y0 + (dy * p.crop_h) / p.dst_h, p.src_h - 1u);
+    uint px = curr[sy * p.src_stride_px + sx];
+    vec3 c = unpack_xrgb(px);
+
+    uint oidx = dy * p.dst_w + dx;
+    uint plane = p.dst_w * p.dst_h;
+    out_rgb[oidx] = c.r;
+    out_rgb[plane + oidx] = c.g;
+    out_rgb[2u * plane + oidx] = c.b;
+}

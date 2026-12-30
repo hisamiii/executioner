@@ -1,0 +1,155 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Cooperative-matrix (WMMA 16x16x16) FlashAttention for bidirectional GQA (d_head=64, 16Q/8KV)
+// 1 subgroup (32 lanes) handles 16 query rows for 1 Q head (kvh = qh / 2)!
+// Grid: (16, n_pos / 16, 1) -> M=32: 128 WGs, M=64: 256 WGs, M=208: 832 WGs!
+// Each iteration loads 16 K rows and 16 V rows (64 dims) into LDS, computes:
+//   S[16, 16] = scale * Q[16, 64] * K[16, 64]^T  (4 WMMAs!)
+//   Row-wise online softmax in F32 (in shS[16][16])
+//   O[16, 64] = alpha * O + P[16, 16] * V[16, 64] (4 WMMAs!)
+// Zero tail overhead since n_pos is always a multiple of 16 (128, 256, 832)!
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t Q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t K[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t V[]; };
+layout(std430, binding = 3) writeonly buffer BufO { float16_t O[]; };
+
+layout(push_constant) uniform PC {
+    uint n_pos;
+    float scale;
+} pc;
+
+shared float16_t shQ[16u * 64u];
+shared float16_t shK[16u * 64u];
+shared float16_t shV[16u * 64u];
+shared float shS[16u * 16u];
+shared float16_t shP[16u * 16u];
+shared float shO[16u * 64u];
+shared float shM[16u];
+shared float shL[16u];
+shared float shAlpha[16u];
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint qp0 = gl_WorkGroupID.y * 16u;
+    uint kvh = qh >> 1u;
+    uint lane = gl_LocalInvocationID.x; // 0..31
+
+    // Load Q[16, 64] = 1024 halfs (32 halfs/lane)
+    for (uint i = lane; i < 1024u; i += 32u) {
+        uint r = i >> 6u;
+        uint c = i & 63u;
+        shQ[i] = Q[(qp0 + r) * 1024u + qh * 64u + c];
+    }
+    for (uint i = lane; i < 1024u; i += 32u) shO[i] = 0.0;
+    if (lane < 16u) {
+        shM[lane] = -1e30;
+        shL[lane] = 0.0;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ[4];
+    for (uint d = 0u; d < 4u; d++) {
+        coopMatLoad(matQ[d], shQ, d * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accO[4];
+    for (uint d = 0u; d < 4u; d++) {
+        accO[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint k0 = 0u; k0 < pc.n_pos; k0 += 16u) {
+        // Load K[16, 64] and V[16, 64]
+        for (uint i = lane; i < 1024u; i += 32u) {
+            uint r = i >> 6u;
+            uint c = i & 63u;
+            uint gb = (k0 + r) * 512u + kvh * 64u + c;
+            shK[i] = K[gb];
+            shV[i] = V[gb];
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // S[16, 16] = Q[16, 64] @ K[16, 64]^T
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matS =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint d = 0u; d < 4u; d++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matK;
+            coopMatLoad(matK, shK, d * 16u, 64u, gl_CooperativeMatrixLayoutColumnMajor);
+            matS = coopMatMulAdd(matQ[d], matK, matS);
+        }
+        coopMatStore(matS, shS, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // Online softmax over 16 rows (1 row per 2 lanes? Easier: lane 0..15 handles 1 full row of 16 cols!)
+        if (lane < 16u) {
+            uint rb = lane * 16u;
+            float rmax = shM[lane];
+            for (uint c = 0u; c < 16u; c++) {
+                float s = shS[rb + c] * pc.scale;
+                shS[rb + c] = s;
+                rmax = max(rmax, s);
+            }
+            float alpha = exp(shM[lane] - rmax);
+            float lsum = 0.0;
+            for (uint c = 0u; c < 16u; c++) {
+                float p = exp(shS[rb + c] - rmax);
+                shP[rb + c] = float16_t(p);
+                lsum += p;
+            }
+            shM[lane] = rmax;
+            shL[lane] = shL[lane] * alpha + lsum;
+            shAlpha[lane] = alpha;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // Rescale accO by alpha[r] via shO
+        for (uint d = 0u; d < 4u; d++) {
+            coopMatStore(accO[d], shO, d * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint i = lane; i < 1024u; i += 32u) {
+            uint r = i >> 6u;
+            shO[i] *= shAlpha[r];
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint d = 0u; d < 4u; d++) {
+            coopMatLoad(accO[d], shO, d * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+
+        // O += P[16, 16] @ V[16, 64]
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matP;
+        coopMatLoad(matP, shP, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint d = 0u; d < 4u; d++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV;
+            coopMatLoad(matV, shV, d * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            accO[d] = coopMatMulAdd(matP, matV, accO[d]);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+
+    // Store normalized O
+    for (uint d = 0u; d < 4u; d++) {
+        coopMatStore(accO[d], shO, d * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = lane; i < 1024u; i += 32u) {
+        uint r = i >> 6u;
+        uint c = i & 63u;
+        O[(qp0 + r) * 1024u + qh * 64u + c] = float16_t(shO[i] / shL[r]);
+    }
+}

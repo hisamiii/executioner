@@ -1,0 +1,104 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Tiled bidirectional GQA FlashAttention (d_head=64, 16 Q heads, 8 KV heads)
+// Each WG handles 1 KV head (2 Q heads!) and 4 query positions (8 subgroups? No: 4 subgroups x 2 Q heads = 8 q rows!)
+// Loads TILE_KV=32 K & V rows into LDS once, reused by all 8 (q_pos, q_head) queries!
+// -> 8x less K/V global traffic + zero branch divergence!
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t Q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t K[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t V[]; };
+layout(std430, binding = 3) writeonly buffer BufO { float16_t O[]; };
+
+layout(push_constant) uniform PC {
+    uint n_pos;
+    float scale;
+} pc;
+
+// 32 KV rows * 64 dims * 2 (K and V) * 2B = 8 KB LDS
+shared float16_t shK[32u * 64u];
+shared float16_t shV[32u * 64u];
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;   // 0..7
+    uint qp_base = gl_WorkGroupID.y * 4u;
+    uint lane = gl_LocalInvocationID.x; // 0..31 -> dims 2*lane, 2*lane+1
+    uint sg = gl_LocalInvocationID.y;   // 0..3 -> query offset
+    uint tid = sg * 32u + lane;         // 0..127
+
+    uint qp = qp_base + sg;
+    bool valid_q = (qp < pc.n_pos);
+    uint qh0 = kvh * 2u;
+    uint qh1 = kvh * 2u + 1u;
+
+    float q0a = 0.0, q0b = 0.0, q1a = 0.0, q1b = 0.0;
+    if (valid_q) {
+        uint qb0 = qp * 1024u + qh0 * 64u + lane * 2u;
+        uint qb1 = qp * 1024u + qh1 * 64u + lane * 2u;
+        q0a = float(Q[qb0]) * pc.scale; q0b = float(Q[qb0 + 1u]) * pc.scale;
+        q1a = float(Q[qb1]) * pc.scale; q1b = float(Q[qb1 + 1u]) * pc.scale;
+    }
+
+    float m0 = -1e30, l0 = 0.0, o0a = 0.0, o0b = 0.0;
+    float m1 = -1e30, l1 = 0.0, o1a = 0.0, o1b = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.n_pos; k0 += 32u) {
+        // Cooperative load 32 K and V rows (32 * 64 = 2048 halfs = 16 halfs per thread)
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint kr = idx >> 5u;       // 0..31
+            uint kc2 = (idx & 31u) << 1u;
+            uint kp = k0 + kr;
+            if (kp < pc.n_pos) {
+                uint gb = kp * 512u + kvh * 64u + kc2;
+                shK[kr * 64u + kc2 + 0u] = K[gb + 0u];
+                shK[kr * 64u + kc2 + 1u] = K[gb + 1u];
+                shV[kr * 64u + kc2 + 0u] = V[gb + 0u];
+                shV[kr * 64u + kc2 + 1u] = V[gb + 1u];
+            }
+        }
+        barrier();
+
+        if (valid_q) {
+            uint kend = min(32u, pc.n_pos - k0);
+            for (uint kr = 0u; kr < kend; kr++) {
+                uint kb = kr * 64u + lane * 2u;
+                float ka = float(shK[kb + 0u]);
+                float kbv = float(shK[kb + 1u]);
+                float va = float(shV[kb + 0u]);
+                float vb = float(shV[kb + 1u]);
+
+                float s0 = subgroupAdd(q0a * ka + q0b * kbv);
+                float mn0 = max(m0, s0);
+                float a0 = exp(m0 - mn0);
+                float b0 = exp(s0 - mn0);
+                l0 = l0 * a0 + b0;
+                o0a = o0a * a0 + b0 * va;
+                o0b = o0b * a0 + b0 * vb;
+                m0 = mn0;
+
+                float s1 = subgroupAdd(q1a * ka + q1b * kbv);
+                float mn1 = max(m1, s1);
+                float a1 = exp(m1 - mn1);
+                float b1 = exp(s1 - mn1);
+                l1 = l1 * a1 + b1;
+                o1a = o1a * a1 + b1 * va;
+                o1b = o1b * a1 + b1 * vb;
+                m1 = mn1;
+            }
+        }
+        barrier();
+    }
+
+    if (valid_q) {
+        float il0 = 1.0 / l0;
+        float il1 = 1.0 / l1;
+        uint ob0 = qp * 1024u + qh0 * 64u + lane * 2u;
+        uint ob1 = qp * 1024u + qh1 * 64u + lane * 2u;
+        O[ob0 + 0u] = float16_t(o0a * il0); O[ob0 + 1u] = float16_t(o0b * il0);
+        O[ob1 + 0u] = float16_t(o1a * il1); O[ob1 + 1u] = float16_t(o1b * il1);
+    }
+}

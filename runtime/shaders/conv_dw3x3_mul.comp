@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused conv2d_in_proj split + gate + 3x3 depthwise conv (pad=1) + middle gate!
+// Input proj: [ph*pw, 3072] FP16 where [0..1024)=first, [1024..2048)=middle, [2048..3072)=third
+// Weight dw: [1024, 3, 3] F32 (ggml [3,3,1,1024])
+// Output: [ph*pw, 1024] FP16
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Proj { float16_t p[]; };
+layout(std430, binding = 1) readonly buffer WDW { float w[]; };
+layout(std430, binding = 2) writeonly buffer Out { float16_t y[]; };
+
+layout(push_constant) uniform PC {
+    uint pw;
+    uint ph;
+} pc;
+
+void main() {
+    uint pos = gl_WorkGroupID.y;
+    uint c = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    if (c >= 1024u) return;
+    int px = int(pos % pc.pw);
+    int py = int(pos / pc.pw);
+    uint wb = c * 9u;
+    float sum = 0.0;
+    for (int ky = 0; ky < 3; ky++) {
+        int iy = py + ky - 1;
+        if (iy < 0 || iy >= int(pc.ph)) continue;
+        for (int kx = 0; kx < 3; kx++) {
+            int ix = px + kx - 1;
+            if (ix < 0 || ix >= int(pc.pw)) continue;
+            uint row = (uint(iy) * pc.pw + uint(ix)) * 3072u;
+            float first = float(p[row + c]);
+            float third = float(p[row + 2048u + c]);
+            sum += (first * third) * w[wb + uint(ky * 3 + kx)];
+        }
+    }
+    float mid = float(p[pos * 3072u + 1024u + c]);
+    y[pos * 1024u + c] = float16_t(mid * sum);
+}

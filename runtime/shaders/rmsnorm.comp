@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Src { float16_t x[]; };
+layout(std430, binding = 1) readonly buffer Weight { float w[]; };
+layout(std430, binding = 2) writeonly buffer Dst { float16_t y[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint D;
+    float eps;
+} pc;
+
+shared float s_sum[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.N) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.D;
+    float sum = 0.0;
+    for (uint i = tid; i < pc.D; i += 256u) {
+        float v = float(x[base + i]);
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sum[gl_SubgroupID] = sum;
+    }
+    barrier();
+    float total = 0.0;
+    if (tid == 0u) {
+        for (uint s = 0u; s < gl_NumSubgroups; s++) total += s_sum[s];
+        s_sum[0] = inversesqrt(total / float(pc.D) + pc.eps);
+    }
+    barrier();
+    float scale = s_sum[0];
+    for (uint i = tid; i < pc.D; i += 256u) {
+        float v = float(x[base + i]);
+        y[base + i] = float16_t(v * scale * w[i]);
+    }
+}

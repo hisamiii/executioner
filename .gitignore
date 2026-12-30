@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Build and compiled artifacts
+*.o
+*.so
+*.a
+*.spv
+*.loom
+*.xdna
+build*/
+dist/
+*.out
+*.pid
+
+# Models, checkpoints, datasets, archives
+models/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.gguf
+*.nc16
+*.parquet
+*.arrow
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.npz
+*.npy
+*.rgb
+*.jar
+
+# Logs and experiment tracking
+logs/
+wandb/
+*.log
+last_escalation.jsonl
+eval_leakage_index.json

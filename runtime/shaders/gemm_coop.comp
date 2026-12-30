@@ -1,0 +1,162 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// Cooperative matrix GEMM: C[M, N] = A[M, K] * W[N, K]^T
+// Specialization constants control tile size for different shapes:
+//   BM=64, BN=64, BK=32 (4 subgroups, each 32x32 = 2x2 coopmats) -> great for M>=64
+//   BM=32, BN=64, BK=32 (4 subgroups, each 16x32 = 1x2 coopmats) -> great for M=32
+//   BM=32, BN=32, BK=32 (4 subgroups, each 16x16 = 1x1 coopmat)  -> great for narrow M, big K
+layout(constant_id = 0) const uint BM = 64u;
+layout(constant_id = 1) const uint BN = 64u;
+layout(constant_id = 2) const uint BK = 32u;
+layout(constant_id = 3) const uint WG_SUBGROUPS_M = 2u;
+layout(constant_id = 4) const uint WG_SUBGROUPS_N = 2u;
+// MODE: 0=plain f16, 1=residual f16, 2=bias+gelu_erf f16, 3=bias f32
+layout(constant_id = 5) const uint OUT_MODE = 0u;
+
+layout(local_size_x = 128) in; // 4 subgroups * 32 lanes
+
+layout(std430, binding = 0) readonly buffer BufA { f16vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer BufW { f16vec4 w4[]; };
+layout(std430, binding = 2) readonly buffer BufAux { float aux[]; };    // bias (F32) for mode 2/3
+layout(std430, binding = 3) readonly buffer BufRes { float16_t res[]; }; // residual (F16) for mode 1
+layout(std430, binding = 4) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 5) writeonly buffer BufC32 { float c32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+// Stride padded by 8 halfs (16B aligned) to reduce LDS bank conflicts
+const uint AS = 40u; // max BK=32 -> 32 + 8
+shared float16_t shA[64u * 40u];
+shared float16_t shB[64u * 40u]; // stores W tile [BN, BK] row-major (so col-major for B!)
+shared float shOut[128u * 16u];  // unused unless needed; each subgroup has 16x16 staging? Wait: use per-subgroup!
+// Wait: better to reuse shA/shB space for C staging after K loop!
+// 4 subgroups * 256 floats = 1024 floats = 4096 bytes.
+// shA + shB is at least 2 * 32 * 40 * 2B = 5120 bytes, we can declare shC separately (only 4 KB).
+shared float shC[4u * 256u];
+
+float fast_erf(float x) {
+    // Abramowitz & Stegun 7.1.26, max err < 1.5e-7
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + fast_erf(x * 0.7071067811865475244));
+}
+
+void main() {
+    const uint SG_M_TILES = BM / (WG_SUBGROUPS_M * 16u);
+    const uint SG_N_TILES = BN / (WG_SUBGROUPS_N * 16u);
+    const uint K_STEPS = BK / 16u;
+    const uint K4 = pc.K >> 2u;
+    const uint BK4 = BK >> 2u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint sg_m = sg / WG_SUBGROUPS_N;
+    uint sg_n = sg % WG_SUBGROUPS_N;
+
+    uint m0 = gl_WorkGroupID.y * BM;
+    uint n0 = gl_WorkGroupID.x * BN;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    for (uint im = 0u; im < SG_M_TILES; im++) {
+        for (uint in_ = 0u; in_ < SG_N_TILES; in_++) {
+            acc[im][in_] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    uint a_elems4 = BM * BK4;
+    uint b_elems4 = BN * BK4;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += BK) {
+        uint k04 = k0 >> 2u;
+        // Cooperative load A[BM, BK] as f16vec4
+        for (uint idx = tid; idx < a_elems4; idx += 128u) {
+            uint lr = idx / BK4;
+            uint lc4 = idx % BK4;
+            f16vec4 v = a4[(m0 + lr) * K4 + (k04 + lc4)];
+            uint base = lr * AS + (lc4 << 2u);
+            shA[base + 0u] = v.x;
+            shA[base + 1u] = v.y;
+            shA[base + 2u] = v.z;
+            shA[base + 3u] = v.w;
+        }
+        // Cooperative load W[BN, BK] as f16vec4 (W is [N, K], so W^T is col-major with stride AS!)
+        for (uint idx = tid; idx < b_elems4; idx += 128u) {
+            uint lr = idx / BK4;
+            uint lc4 = idx % BK4;
+            f16vec4 v = w4[(n0 + lr) * K4 + (k04 + lc4)];
+            uint base = lr * AS + (lc4 << 2u);
+            shB[base + 0u] = v.x;
+            shB[base + 1u] = v.y;
+            shB[base + 2u] = v.z;
+            shB[base + 3u] = v.w;
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < K_STEPS; kk++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
+            for (uint im = 0u; im < SG_M_TILES; im++) {
+                uint ar = (sg_m * SG_M_TILES + im) * 16u;
+                coopMatLoad(matA[im], shA, ar * AS + kk * 16u, AS, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint in_ = 0u; in_ < SG_N_TILES; in_++) {
+                uint br = (sg_n * SG_N_TILES + in_) * 16u;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, shB, br * AS + kk * 16u, AS, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint im = 0u; im < SG_M_TILES; im++) {
+                    acc[im][in_] = coopMatMulAdd(matA[im], matB, acc[im][in_]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Store C tiles via per-subgroup shC[sg*256]
+    uint lane = gl_SubgroupInvocationID;
+    uint c_base = sg * 256u;
+    for (uint im = 0u; im < SG_M_TILES; im++) {
+        uint gm0 = m0 + (sg_m * SG_M_TILES + im) * 16u;
+        for (uint in_ = 0u; in_ < SG_N_TILES; in_++) {
+            uint gn0 = n0 + (sg_n * SG_N_TILES + in_) * 16u;
+            coopMatStore(acc[im][in_], shC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256u; e += 32u) {
+                uint r = e >> 4u;
+                uint c = e & 15u;
+                uint gm = gm0 + r;
+                uint gn = gn0 + c;
+                if (gm >= pc.M || gn >= pc.N) continue;
+                float val = shC[c_base + e];
+                uint out_idx = gm * pc.N + gn;
+                if (OUT_MODE == 0u) {
+                    c16[out_idx] = float16_t(val);
+                } else if (OUT_MODE == 1u) {
+                    c16[out_idx] = float16_t(val + float(res[out_idx]));
+                } else if (OUT_MODE == 2u) {
+                    c16[out_idx] = float16_t(gelu_erf(val + aux[gn]));
+                } else if (OUT_MODE == 3u) {
+                    c32[out_idx] = val + aux[gn];
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

@@ -1,0 +1,163 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// High-bandwidth RDNA3.5 WMMA GEMM: C[M, N] = A[M, K] * W[N, K]^T
+// Key wins over gemm_coop:
+//  - uvec4 (16-byte = 8 FP16) vectorized global loads
+//  - Direct coopMatLoad from LDS with BK=64 (half the barriers, 2x MLP)
+//  - Double-buffered/prefetched global loads in registers while WMMA runs!
+//  - Supports BM=128 (zero weight reload when M=128!), BN=32/64, BK=64
+//  - Flexible subgroup count (256 threads = 8 subgroups for BM=128, or 128 threads = 4 subgroups)
+layout(constant_id = 0) const uint BM = 128u;
+layout(constant_id = 1) const uint BN = 32u;
+layout(constant_id = 2) const uint BK = 64u;
+layout(constant_id = 3) const uint WG_SG_M = 8u;
+layout(constant_id = 4) const uint WG_SG_N = 1u;
+layout(constant_id = 5) const uint OUT_MODE = 0u; // 0=plain f16, 1=res f16, 2=bias+gelu f16, 3=bias f32
+layout(constant_id = 6) const uint WG_THREADS = 256u;
+
+layout(local_size_x_id = 6) in;
+
+layout(std430, binding = 0) readonly buffer BufA { uvec4 a8[]; };
+layout(std430, binding = 1) readonly buffer BufW { uvec4 w8[]; };
+layout(std430, binding = 2) readonly buffer BufAux { float aux[]; };
+layout(std430, binding = 3) readonly buffer BufRes { float16_t res[]; };
+layout(std430, binding = 4) writeonly buffer BufC16 { float16_t c16[]; };
+layout(std430, binding = 5) writeonly buffer BufC32 { float c32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint split_k; // reserved
+} pc;
+
+// Max LDS: shA 128*72*2 = 18KB, shB 64*72*2 = 9KB, shC 8*256*4 = 8KB -> total <= 35KB (< 64KB limit!)
+// Pad stride by 8 halfs (16B aligned) to avoid bank conflicts
+const uint AS = 72u; // BK=64 + 8
+shared float16_t shA[128u * 72u];
+shared float16_t shB[64u * 72u];
+shared float shC[8u * 256u];
+
+float fast_erf(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + fast_erf(x * 0.7071067811865475244));
+}
+
+void store_uvec4_f16_A(uint base, uvec4 v) {
+    f16vec2 p0 = unpackFloat2x16(v.x);
+    f16vec2 p1 = unpackFloat2x16(v.y);
+    f16vec2 p2 = unpackFloat2x16(v.z);
+    f16vec2 p3 = unpackFloat2x16(v.w);
+    shA[base + 0u] = p0.x; shA[base + 1u] = p0.y;
+    shA[base + 2u] = p1.x; shA[base + 3u] = p1.y;
+    shA[base + 4u] = p2.x; shA[base + 5u] = p2.y;
+    shA[base + 6u] = p3.x; shA[base + 7u] = p3.y;
+}
+
+void store_uvec4_f16_B(uint base, uvec4 v) {
+    f16vec2 p0 = unpackFloat2x16(v.x);
+    f16vec2 p1 = unpackFloat2x16(v.y);
+    f16vec2 p2 = unpackFloat2x16(v.z);
+    f16vec2 p3 = unpackFloat2x16(v.w);
+    shB[base + 0u] = p0.x; shB[base + 1u] = p0.y;
+    shB[base + 2u] = p1.x; shB[base + 3u] = p1.y;
+    shB[base + 4u] = p2.x; shB[base + 5u] = p2.y;
+    shB[base + 6u] = p3.x; shB[base + 7u] = p3.y;
+}
+
+void main() {
+    const uint SG_M = BM / (WG_SG_M * 16u);
+    const uint SG_N = BN / (WG_SG_N * 16u);
+    const uint K_STEPS = BK / 16u;
+    const uint K8 = pc.K >> 3u;
+    const uint BK8 = BK >> 3u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint sg_m = sg / WG_SG_N;
+    uint sg_n = sg % WG_SG_N;
+
+    uint m0 = gl_WorkGroupID.y * BM;
+    uint n0 = gl_WorkGroupID.x * BN;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    for (uint im = 0u; im < SG_M; im++)
+        for (uint in_ = 0u; in_ < SG_N; in_++)
+            acc[im][in_] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint a_cnt = BM * BK8;
+    uint b_cnt = BN * BK8;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += BK) {
+        uint k08 = k0 >> 3u;
+        for (uint idx = tid; idx < a_cnt; idx += WG_THREADS) {
+            uint lr = idx / BK8;
+            uint lc8 = idx % BK8;
+            uvec4 v = a8[(m0 + lr) * K8 + (k08 + lc8)];
+            store_uvec4_f16_A(lr * AS + (lc8 << 3u), v);
+        }
+        for (uint idx = tid; idx < b_cnt; idx += WG_THREADS) {
+            uint lr = idx / BK8;
+            uint lc8 = idx % BK8;
+            uvec4 v = w8[(n0 + lr) * K8 + (k08 + lc8)];
+            store_uvec4_f16_B(lr * AS + (lc8 << 3u), v);
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < K_STEPS; kk++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
+            for (uint im = 0u; im < SG_M; im++) {
+                uint ar = (sg_m * SG_M + im) * 16u;
+                coopMatLoad(matA[im], shA, ar * AS + kk * 16u, AS, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint in_ = 0u; in_ < SG_N; in_++) {
+                uint br = (sg_n * SG_N + in_) * 16u;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, shB, br * AS + kk * 16u, AS, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint im = 0u; im < SG_M; im++) {
+                    acc[im][in_] = coopMatMulAdd(matA[im], matB, acc[im][in_]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    uint lane = gl_SubgroupInvocationID;
+    uint c_base = sg * 256u;
+    for (uint im = 0u; im < SG_M; im++) {
+        uint gm0 = m0 + (sg_m * SG_M + im) * 16u;
+        for (uint in_ = 0u; in_ < SG_N; in_++) {
+            uint gn0 = n0 + (sg_n * SG_N + in_) * 16u;
+            coopMatStore(acc[im][in_], shC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256u; e += 32u) {
+                uint r = e >> 4u;
+                uint c = e & 15u;
+                uint gm = gm0 + r;
+                uint gn = gn0 + c;
+                if (gm >= pc.M || gn >= pc.N) continue;
+                float val = shC[c_base + e];
+                uint out_idx = gm * pc.N + gn;
+                if (OUT_MODE == 0u) c16[out_idx] = float16_t(val);
+                else if (OUT_MODE == 1u) c16[out_idx] = float16_t(val + float(res[out_idx]));
+                else if (OUT_MODE == 2u) c16[out_idx] = float16_t(gelu_erf(val + aux[gn]));
+                else if (OUT_MODE == 3u) c32[out_idx] = val + aux[gn];
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// In-place per-head RMSNorm + 2D Vision RoPE (GGML_ROPE_TYPE_VISION, d_head=64)
+// Q: [n_pos, 16, 64] FP16, K: [n_pos, 8, 64] FP16
+// Dispatch: (24, n_pos, 1) -> heads 0..15 = Q, 16..23 = K
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) buffer BufQ { float16_t Q[]; };
+layout(std430, binding = 1) buffer BufK { float16_t K[]; };
+layout(std430, binding = 2) readonly buffer QNorm { float qn[]; };
+layout(std430, binding = 3) readonly buffer KNorm { float kn[]; };
+
+layout(push_constant) uniform PC {
+    uint pw;
+    uint ph;
+    float eps;
+    float rope_theta;
+} pc;
+
+void main() {
+    uint h_all = gl_WorkGroupID.x;
+    uint pos = gl_WorkGroupID.y;
+    uint j = gl_LocalInvocationID.x; // 0..31 (pair j, j+32)
+    bool is_q = (h_all < 16u);
+    uint h = is_q ? h_all : (h_all - 16u);
+    uint stride = is_q ? 1024u : 512u;
+    uint base = pos * stride + h * 64u;
+
+    float v0 = is_q ? float(Q[base + j])       : float(K[base + j]);
+    float v1 = is_q ? float(Q[base + j + 32u]) : float(K[base + j + 32u]);
+
+    float sq = v0 * v0 + v1 * v1;
+    float total = subgroupAdd(sq);
+    float inv_rms = inversesqrt(total * (1.0 / 64.0) + pc.eps);
+
+    float w0 = is_q ? qn[j]       : kn[j];
+    float w1 = is_q ? qn[j + 32u] : kn[j + 32u];
+    v0 *= inv_rms * w0;
+    v1 *= inv_rms * w1;
+
+    // 2D Vision RoPE: first 16 pairs rotate by y, next 16 pairs rotate by x
+    // theta_scale = rope_theta^(-2 / 32) = rope_theta^(-1/16)
+    float py = float(pos / pc.pw);
+    float px = float(pos % pc.pw);
+    float coord = (j < 16u) ? py : px;
+    uint dim_idx = (j < 16u) ? j : (j - 16u);
+    float freq = pow(pc.rope_theta, -float(dim_idx) * (1.0 / 16.0));
+    float angle = coord * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    float o0 = v0 * c - v1 * s;
+    float o1 = v0 * s + v1 * c;
+
+    if (is_q) {
+        Q[base + j]       = float16_t(o0);
+        Q[base + j + 32u] = float16_t(o1);
+    } else {
+        K[base + j]       = float16_t(o0);
+        K[base + j + 32u] = float16_t(o1);
+    }
+}

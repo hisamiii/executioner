@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Bidirectional GQA attention (d_head=64, 16 Q heads, 8 KV heads)
+// 1 workgroup of 32 threads (1 subgroup) per (q_pos, q_head).
+// Online softmax with F32 accumulation -> exact numerical parity!
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { float16_t Q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float16_t K[]; };
+layout(std430, binding = 2) readonly buffer BufV { float16_t V[]; };
+layout(std430, binding = 3) writeonly buffer BufO { float16_t O[]; };
+
+layout(push_constant) uniform PC {
+    uint n_pos;
+    float scale;
+} pc;
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint qp = gl_WorkGroupID.y;
+    uint kvh = qh >> 1u; // 2 Q heads per KV head
+    uint lane = gl_LocalInvocationID.x; // 0..31 -> handles dims lane*2, lane*2+1
+
+    uint qbase = qp * 1024u + qh * 64u + lane * 2u;
+    float q0 = float(Q[qbase + 0u]) * pc.scale;
+    float q1 = float(Q[qbase + 1u]) * pc.scale;
+
+    float m_i = -1e30;
+    float l_i = 0.0;
+    float o0 = 0.0;
+    float o1 = 0.0;
+
+    uint kv_off = kvh * 64u + lane * 2u;
+    for (uint kp = 0u; kp < pc.n_pos; kp++) {
+        uint kb = kp * 512u + kv_off;
+        float k0 = float(K[kb + 0u]);
+        float k1 = float(K[kb + 1u]);
+        float score = subgroupAdd(q0 * k0 + q1 * k1);
+
+        float m_new = max(m_i, score);
+        float alpha = exp(m_i - m_new);
+        float beta = exp(score - m_new);
+        l_i = l_i * alpha + beta;
+        float v0 = float(V[kb + 0u]);
+        float v1 = float(V[kb + 1u]);
+        o0 = o0 * alpha + beta * v0;
+        o1 = o1 * alpha + beta * v1;
+        m_i = m_new;
+    }
+
+    float inv_l = 1.0 / l_i;
+    uint obase = qp * 1024u + qh * 64u + lane * 2u;
+    O[obase + 0u] = float16_t(o0 * inv_l);
+    O[obase + 1u] = float16_t(o1 * inv_l);
+}

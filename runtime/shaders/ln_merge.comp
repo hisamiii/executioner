@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused mm.input_norm (LayerNorm eps=1e-6) + 2x2 spatial merge!
+// Input: [ph*pw, 1024] FP16
+// Output: [(ph/2)*(pw/2), 4096] FP16
+// Dispatch: (pw/2, ph/2, 1) -> each WG computes 1 merged token (4 sub-patches)
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Src { float16_t x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer B { float b[]; };
+layout(std430, binding = 3) writeonly buffer Dst { float16_t y[]; };
+
+layout(push_constant) uniform PC {
+    uint pw;
+    uint ph;
+    float eps;
+} pc;
+
+shared float s_sum[8];
+shared float s_sq[8];
+
+void main() {
+    uint mx = gl_WorkGroupID.x;
+    uint my = gl_WorkGroupID.y;
+    uint mw = pc.pw >> 1u;
+    uint m_idx = my * mw + mx;
+    uint tid = gl_LocalInvocationID.x;
+
+    // 4 sub-patches in 2x2 block: (0,0), (0,1), (1,0), (1,1)
+    uint px_lut[4] = uint[](2u*mx, 2u*mx + 1u, 2u*mx, 2u*mx + 1u);
+    uint py_lut[4] = uint[](2u*my, 2u*my, 2u*my + 1u, 2u*my + 1u);
+
+    for (uint s = 0u; s < 4u; s++) {
+        uint pos = py_lut[s] * pc.pw + px_lut[s];
+        uint base = pos * 1024u;
+        float sum = 0.0;
+        float sq = 0.0;
+        for (uint i = tid; i < 1024u; i += 256u) {
+            float v = float(x[base + i]);
+            sum += v;
+            sq += v * v;
+        }
+        sum = subgroupAdd(sum);
+        sq = subgroupAdd(sq);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sum[gl_SubgroupID] = sum;
+            s_sq[gl_SubgroupID] = sq;
+        }
+        barrier();
+        if (tid == 0u) {
+            float tsum = 0.0, tsq = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; g++) {
+                tsum += s_sum[g];
+                tsq += s_sq[g];
+            }
+            float mean = tsum * (1.0 / 1024.0);
+            float var = max(0.0, tsq * (1.0 / 1024.0) - mean * mean);
+            s_sum[0] = mean;
+            s_sq[0] = inversesqrt(var + pc.eps);
+        }
+        barrier();
+        float mean = s_sum[0];
+        float inv_std = s_sq[0];
+        uint obase = m_idx * 4096u + s * 1024u;
+        for (uint i = tid; i < 1024u; i += 256u) {
+            float v = float(x[base + i]);
+            y[obase + i] = float16_t((v - mean) * inv_std * w[i] + b[i]);
+        }
+        barrier();
+    }
+}

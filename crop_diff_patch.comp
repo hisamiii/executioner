@@ -1,0 +1,111 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer SrcCurr { uint curr[]; };
+layout(std430, binding = 1) readonly buffer SrcPrev { uint prev[]; };
+layout(std430, binding = 2) writeonly buffer DstGlobal { float global_rgb[]; };
+layout(std430, binding = 3) writeonly buffer DstFovea  { float fovea_rgb[];  };
+layout(std430, binding = 4) writeonly buffer DstDiff   { float diff_buf[];   };
+layout(std430, binding = 5) buffer Stats {
+    uint changed_px_global;
+    uint changed_px_fovea;
+    uint patch64_changed;      // count of changed tiles out of 64 (8x8 on 256x256 global)
+    uint patch144_changed;     // count of changed tiles out of 144 (12x12 on 384x384 global)
+    uint patch64_fov_changed;  // count of changed tiles out of 64 (8x8 on 256x256 fovea)
+    uint patch64_mask[2];      // 64-bit mask for 8x8 global
+    uint patch144_mask[5];     // 144-bit mask for 12x12 global (5x32 = 160 bits)
+    uint patch_fov_mask[2];    // 64-bit mask for 8x8 fovea
+    uint tile_px_hits_64[64];  // changed pixel count inside each 8x8 tile
+    uint tile_px_hits_144[144];// changed pixel count inside each 12x12 tile
+    uint tile_px_hits_fov[64]; // changed pixel count inside each 8x8 fovea tile
+};
+
+layout(push_constant) uniform Params {
+    uint src_w;
+    uint src_h;
+    uint src_stride_px;
+    uint glob_sz;      // 384
+    uint fov_sz;       // 256 (padded from 224 -> 8x8 merged 32px tokens)
+    uint fov_x0;
+    uint fov_y0;
+    uint threshold;    // 0..255 channel max-abs threshold
+} p;
+
+vec3 unpack_xrgb(uint px) {
+    // DRM XRGB8888 / ARGB8888 little-endian bytes: B, G, R, X
+    return vec3(float((px >> 16) & 0xFFu), float((px >> 8) & 0xFFu), float(px & 0xFFu)) * (1.0 / 255.0);
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+
+    // 1) Global 384x384 downsample + diff + 12x12 (144) & 8x8 (64) patch hit counts
+    if (gx < p.glob_sz && gy < p.glob_sz) {
+        uint sx = (gx * p.src_w) / p.glob_sz;
+        uint sy = (gy * p.src_h) / p.glob_sz;
+        uint sidx = sy * p.src_stride_px + sx;
+        uint cpx = curr[sidx];
+        uint ppx = prev[sidx];
+        vec3 c = unpack_xrgb(cpx);
+        vec3 pr = unpack_xrgb(ppx);
+        uint oidx = gy * p.glob_sz + gx;
+        uint plane = p.glob_sz * p.glob_sz;
+        global_rgb[oidx] = c.r;
+        global_rgb[plane + oidx] = c.g;
+        global_rgb[2u * plane + oidx] = c.b;
+        vec3 d = abs(c - pr);
+        float dm = max(d.r, max(d.g, d.b));
+        diff_buf[oidx] = dm;
+        if (dm * 255.0 > float(p.threshold)) {
+            atomicAdd(changed_px_global, 1u);
+            // 12x12 tile on 384x384 (32x32 px each) -> 144 patches
+            uint tx12 = min(gx / 32u, 11u);
+            uint ty12 = min(gy / 32u, 11u);
+            uint ti12 = ty12 * 12u + tx12;
+            uint old12 = atomicAdd(tile_px_hits_144[ti12], 1u);
+            if (old12 == 0u) {
+                atomicAdd(patch144_changed, 1u);
+                atomicOr(patch144_mask[ti12 >> 5u], 1u << (ti12 & 31u));
+            }
+            // 8x8 tile on 384x384 (48x48 px each, equivalent to 256g_only 8x8 grid) -> 64 patches
+            uint tx8 = min((gx * 8u) / p.glob_sz, 7u);
+            uint ty8 = min((gy * 8u) / p.glob_sz, 7u);
+            uint ti8 = ty8 * 8u + tx8;
+            uint old8 = atomicAdd(tile_px_hits_64[ti8], 1u);
+            if (old8 == 0u) {
+                atomicAdd(patch64_changed, 1u);
+                atomicOr(patch64_mask[ti8 >> 5u], 1u << (ti8 & 31u));
+            }
+        }
+    }
+
+    // 2) Fovea 256x256 (1:1 crop centered on fov_x0,fov_y0) + 8x8 (64) patch hit counts
+    if (gx < p.fov_sz && gy < p.fov_sz) {
+        uint sx = min(p.fov_x0 + gx, p.src_w - 1u);
+        uint sy = min(p.fov_y0 + gy, p.src_h - 1u);
+        uint sidx = sy * p.src_stride_px + sx;
+        uint cpx = curr[sidx];
+        uint ppx = prev[sidx];
+        vec3 c = unpack_xrgb(cpx);
+        vec3 pr = unpack_xrgb(ppx);
+        uint oidx = gy * p.fov_sz + gx;
+        uint plane = p.fov_sz * p.fov_sz;
+        fovea_rgb[oidx] = c.r;
+        fovea_rgb[plane + oidx] = c.g;
+        fovea_rgb[2u * plane + oidx] = c.b;
+        vec3 d = abs(c - pr);
+        float dm = max(d.r, max(d.g, d.b));
+        if (dm * 255.0 > float(p.threshold)) {
+            atomicAdd(changed_px_fovea, 1u);
+            uint tx = min(gx / 32u, 7u);
+            uint ty = min(gy / 32u, 7u);
+            uint ti = ty * 8u + tx;
+            uint old = atomicAdd(tile_px_hits_fov[ti], 1u);
+            if (old == 0u) {
+                atomicAdd(patch64_fov_changed, 1u);
+                atomicOr(patch_fov_mask[ti >> 5u], 1u << (ti & 31u));
+            }
+        }
+    }
+}
